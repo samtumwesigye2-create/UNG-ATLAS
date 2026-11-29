@@ -1,9 +1,10 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.responses import HTMLResponse,RedirectResponse
 from pydantic import BaseModel, Field
 from datetime import datetime,timezone
 import os,json,urllib.request,time
 from capability_registry import registry
+from atlas_security import permission_dependency
 from scm import router as scm_router
 SYSTEM_ID='UNG-ATLAS';VERSION='1.1.0';app=FastAPI(title='UNG-ATLAS',version=VERSION)
 app.include_router(scm_router)
@@ -87,20 +88,20 @@ def console(sid:str):
 def health():return {'status':'ok','service':SYSTEM_ID,'version':VERSION,'registry_services':len(registry.list())}
 @app.get('/v1/system')
 def system():return {'system_id':SYSTEM_ID,'version':VERSION,'domain':'enterprise-control-infrastructure','capabilities':['service-registry','capability-discovery','health-probing','edge-node-registry','edge-heartbeats','edge-telemetry','national-operations-status','unified-tracing','tamper-evident-evidence','dependency-registry','disaster-recovery','machine-credential-registry','policy-engine','classification-registry','records-management','observability','integration-certification','cmdb']}
-@app.post('/v1/registry/services')
+@app.post('/v1/registry/services',dependencies=[Depends(permission_dependency('atlas.registry.write'))])
 def register_service(p:ServiceIn):return rec(registry.register(p.system_id,p.name,p.base_url,p.capabilities,p.kind,p.active))
-@app.get('/v1/registry/services')
+@app.get('/v1/registry/services',dependencies=[Depends(permission_dependency('atlas.registry.read'))])
 def list_services(active_only:bool=False):return {'services':[rec(r) for r in registry.list(active_only)]}
-@app.get('/v1/registry/services/{sid}')
+@app.get('/v1/registry/services/{sid}',dependencies=[Depends(permission_dependency('atlas.registry.read'))])
 def get_service(sid:str):
  r=registry.get(sid)
  if not r:raise HTTPException(404,'service_not_found')
  return rec(r)
-@app.get('/v1/registry/discover/{capability}')
+@app.get('/v1/registry/discover/{capability}',dependencies=[Depends(permission_dependency('atlas.registry.read'))])
 def discover(capability:str):return {'capability':capability,'services':[rec(r) for r in registry.discover(capability)]}
-@app.get('/v1/probe/{sid}')
+@app.get('/v1/probe/{sid}',dependencies=[Depends(permission_dependency('atlas.registry.read'))])
 def live_probe(sid:str,path:str='/health'):return probe(sid,path if path in ['/health','/ready'] else '/health')
-@app.get('/v1/telemetry')
+@app.get('/v1/telemetry',dependencies=[Depends(permission_dependency('atlas.registry.read'))])
 def telemetry():
  x=[dict(id=r.system_id,**probe(r.system_id)) for r in registry.list(active_only=True)];return {'systems':x,'online':sum(v['status']=='online' for v in x),'total':len(x),'timestamp':datetime.now(timezone.utc).isoformat()}
 from control_plane import router as control_router
