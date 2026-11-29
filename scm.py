@@ -1,13 +1,18 @@
 """UNG SCM module: standalone ATLAS-mounted operational inventory workspace."""
 import os, sqlite3, json, csv, io
 from datetime import datetime, timezone
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from atlas_storage import SCM_DB_PATH, ensure_parent
+from atlas_security import permission_dependency
 router=APIRouter(prefix="/scm",tags=["Supply Chain"])
-DB=os.getenv("UNG_SCM_DB","/tmp/ung_scm.sqlite3")
+DB=os.getenv("UNG_SCM_DB",SCM_DB_PATH)
 def connect():
-    db=sqlite3.connect(DB,timeout=10)
+    ensure_parent(DB)
+    db=sqlite3.connect(DB,timeout=15)
+    db.execute("PRAGMA busy_timeout=15000")
+    db.execute("PRAGMA journal_mode=WAL")
     db.row_factory=sqlite3.Row
     db.execute("CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, quantity REAL NOT NULL DEFAULT 0, unit_cost REAL NOT NULL DEFAULT 0, reorder_point REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', supplier TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY(kind,id))")
     db.commit()
@@ -23,11 +28,11 @@ class Record(BaseModel):
     supplier:str=Field(default="",max_length=200)
 def check(kind):
     if kind not in KINDS:raise HTTPException(404,"Unknown resource")
-@router.get("/api/{kind}")
+@router.get("/api/{kind}",dependencies=[Depends(permission_dependency("atlas.control.read"))])
 def list_records(kind:str):
     check(kind)
     with connect() as db:return [dict(r) for r in db.execute("SELECT * FROM records WHERE kind=? ORDER BY name",(kind,))]
-@router.put("/api/{kind}/{id}")
+@router.put("/api/{kind}/{id}",dependencies=[Depends(permission_dependency("atlas.control.write"))])
 def save(kind:str,id:str,item:Record):
     check(kind)
     if id!=item.id:raise HTTPException(400,"ID mismatch")
@@ -35,18 +40,18 @@ def save(kind:str,id:str,item:Record):
     with connect() as db:
         db.execute("INSERT INTO records(kind,id,name,quantity,unit_cost,reorder_point,status,supplier,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET name=excluded.name,quantity=excluded.quantity,unit_cost=excluded.unit_cost,reorder_point=excluded.reorder_point,status=excluded.status,supplier=excluded.supplier,updated_at=excluded.updated_at",(kind,id,item.name,item.quantity,item.unit_cost,item.reorder_point,item.status,item.supplier,stamp))
     return {"saved":True,"id":id}
-@router.delete("/api/{kind}/{id}")
+@router.delete("/api/{kind}/{id}",dependencies=[Depends(permission_dependency("atlas.control.write"))])
 def remove(kind:str,id:str):
     check(kind)
     with connect() as db:db.execute("DELETE FROM records WHERE kind=? AND id=?",(kind,id))
     return {"deleted":True}
-@router.get("/api/summary")
+@router.get("/api/summary",dependencies=[Depends(permission_dependency("atlas.control.read"))])
 def summary():
     with connect() as db:
         inv=[dict(x) for x in db.execute("SELECT * FROM records WHERE kind='inventory'")]
         totals={k:db.execute("SELECT COUNT(*) FROM records WHERE kind=?",(k,)).fetchone()[0] for k in KINDS}
     return {"counts":totals,"inventory_value":round(sum(x["quantity"]*x["unit_cost"] for x in inv),2),"low_stock":[x for x in inv if x["quantity"]<=x["reorder_point"]]}
-@router.get("/api/export/{kind}")
+@router.get("/api/export/{kind}",dependencies=[Depends(permission_dependency("atlas.control.read"))])
 def export(kind:str):
     check(kind)
     rows=list_records(kind)
