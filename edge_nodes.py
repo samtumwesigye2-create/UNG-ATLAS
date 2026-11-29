@@ -1,13 +1,48 @@
 from datetime import datetime, timezone
-from threading import Lock
-from fastapi import APIRouter, HTTPException
+import json
+import sqlite3
+from contextlib import contextmanager
+from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
 
-router = APIRouter(prefix='/v1/edge', tags=['edge'])
-_lock = Lock()
-_nodes = {}
+from atlas_storage import DB_PATH, ensure_parent
+from atlas_security import permission_dependency
 
-def now(): return datetime.now(timezone.utc).isoformat()
+router = APIRouter(prefix='/v1/edge', tags=['edge'])
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def connect():
+    ensure_parent(DB_PATH)
+    c = sqlite3.connect(DB_PATH, timeout=15)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA busy_timeout=15000")
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS atlas_edge_nodes(
+            node_id TEXT PRIMARY KEY,
+            record_json TEXT NOT NULL,
+            last_seen TEXT NOT NULL
+        )
+    """)
+    return c
+
+
+@contextmanager
+def session():
+    c=connect()
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
 
 class NodeHeartbeat(BaseModel):
     node_id: str = Field(min_length=3, max_length=80)
@@ -25,20 +60,36 @@ class NodeHeartbeat(BaseModel):
     nexus: bool = False
     pulsar: bool = False
 
-@router.post('/heartbeat')
+
+@router.post('/heartbeat', dependencies=[Depends(permission_dependency('edge.telemetry.write'))])
 def heartbeat(p: NodeHeartbeat):
     record = p.model_dump()
-    record['last_seen'] = now()
-    with _lock: _nodes[p.node_id] = record
+    seen = now()
+    record['last_seen'] = seen
+    with session() as c:
+        c.execute(
+            "INSERT INTO atlas_edge_nodes(node_id,record_json,last_seen) VALUES(?,?,?) "
+            "ON CONFLICT(node_id) DO UPDATE SET record_json=excluded.record_json,last_seen=excluded.last_seen",
+            (p.node_id, json.dumps(record, separators=(',', ':')), seen),
+        )
     return {'accepted': True, 'node': record}
 
-@router.get('/nodes')
+
+@router.get('/nodes', dependencies=[Depends(permission_dependency('edge.nodes.read'))])
 def nodes():
-    with _lock: items = list(_nodes.values())
+    with connect() as c:
+        items = [json.loads(row['record_json']) for row in c.execute(
+            "SELECT record_json FROM atlas_edge_nodes ORDER BY node_id"
+        )]
     return {'nodes': items, 'total': len(items), 'timestamp': now()}
 
-@router.get('/nodes/{node_id}')
+
+@router.get('/nodes/{node_id}', dependencies=[Depends(permission_dependency('edge.nodes.read'))])
 def node(node_id: str):
-    with _lock: item = _nodes.get(node_id)
-    if not item: raise HTTPException(404, 'edge_node_not_found')
-    return item
+    with connect() as c:
+        row = c.execute(
+            "SELECT record_json FROM atlas_edge_nodes WHERE node_id=?", (node_id,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, 'edge_node_not_found')
+    return json.loads(row['record_json'])
