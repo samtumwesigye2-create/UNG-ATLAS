@@ -1,5 +1,6 @@
 """UNG SCM module: standalone ATLAS-mounted operational inventory workspace."""
 import os, sqlite3, json, csv, io
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from fastapi import APIRouter, HTTPException, Depends
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -17,6 +18,19 @@ def connect():
     db.execute("CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, quantity REAL NOT NULL DEFAULT 0, unit_cost REAL NOT NULL DEFAULT 0, reorder_point REAL NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', supplier TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, PRIMARY KEY(kind,id))")
     db.commit()
     return db
+
+@contextmanager
+def session():
+    db=connect()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
 KINDS={"inventory","suppliers","purchase_orders","customer_orders","shipments","warehouses"}
 class Record(BaseModel):
     id:str=Field(min_length=1,max_length=100)
@@ -31,7 +45,7 @@ def check(kind):
 @router.get("/api/{kind}",dependencies=[Depends(permission_dependency("atlas.control.read"))])
 def list_records(kind:str):
     check(kind)
-    with connect() as db:return [dict(r) for r in db.execute("SELECT * FROM records WHERE kind=? ORDER BY name",(kind,))]
+    with session() as db:return [dict(r) for r in db.execute("SELECT * FROM records WHERE kind=? ORDER BY name",(kind,))]
 @router.put("/api/{kind}/{id}",dependencies=[Depends(permission_dependency("atlas.control.write"))])
 def save(kind:str,id:str,item:Record):
     check(kind)
