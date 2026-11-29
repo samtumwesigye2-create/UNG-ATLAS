@@ -1,5 +1,6 @@
 """Durable SQLite-backed UNG-ATLAS service and capability registry."""
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import sqlite3
@@ -25,7 +26,7 @@ class CapabilityRegistry:
         self.db_path = db_path or DB_PATH
         self._lock = RLock()
         ensure_parent(self.db_path)
-        with self._connect() as c:
+        with self._session() as c:
             c.execute("""
                 CREATE TABLE IF NOT EXISTS atlas_services(
                     system_id TEXT PRIMARY KEY,
@@ -44,6 +45,18 @@ class CapabilityRegistry:
         c.execute("PRAGMA busy_timeout=15000")
         c.execute("PRAGMA journal_mode=WAL")
         return c
+
+    @contextmanager
+    def _session(self):
+        c = self._connect()
+        try:
+            yield c
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        finally:
+            c.close()
 
     @staticmethod
     def _normalize_id(system_id: str) -> str:
