@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import json
 import sqlite3
+from contextlib import contextmanager
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field
 
@@ -30,6 +31,19 @@ def connect():
     return c
 
 
+@contextmanager
+def session():
+    c=connect()
+    try:
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
+
+
 class NodeHeartbeat(BaseModel):
     node_id: str = Field(min_length=3, max_length=80)
     version: str = ''
@@ -52,7 +66,7 @@ def heartbeat(p: NodeHeartbeat):
     record = p.model_dump()
     seen = now()
     record['last_seen'] = seen
-    with connect() as c:
+    with session() as c:
         c.execute(
             "INSERT INTO atlas_edge_nodes(node_id,record_json,last_seen) VALUES(?,?,?) "
             "ON CONFLICT(node_id) DO UPDATE SET record_json=excluded.record_json,last_seen=excluded.last_seen",
